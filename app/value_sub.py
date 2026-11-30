@@ -377,13 +377,23 @@ async def _sync_from_stripe(row, sub=None):
     return row
 
 
+_enforce_locks: dict = {}
+
+
 async def _enforce(row, user=None):
-    """Kiléptetés, ha tag, de már se Value-előfizetése, se érvényes régi VIP-tagsága nincs."""
+    """Kiléptetés, ha tag, de már se Value-előfizetése, se érvényes régi VIP-tagsága nincs.
+    Felhasználónként zárolva, friss sorral: a Stripe egyszerre több eseményt küld (pl. subscription.deleted +
+    invoice.payment_failed), így a kiléptetés és az üzenetek csak egyszer mennek ki."""
     if not row.get("member"):
         return
-    user = user or _user_by_id(row["user_id"])
-    if not has_access(user, row):
-        await remove_member(row, f"Előfizetés állapota: {row.get('status') or 'régi tagság lejárt'}")
+    lock = _enforce_locks.setdefault(str(row["user_id"]), asyncio.Lock())
+    async with lock:
+        fresh = get_row(row["user_id"]) or row
+        if not fresh.get("member"):
+            return
+        user = user or _user_by_id(row["user_id"])
+        if not has_access(user, fresh):
+            await remove_member(fresh, f"Előfizetés állapota: {fresh.get('status') or 'régi tagság lejárt'}")
 
 
 async def handle_stripe_event(event) -> bool:
