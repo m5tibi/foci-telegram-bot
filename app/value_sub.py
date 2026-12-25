@@ -440,7 +440,8 @@ async def handle_stripe_event(event) -> bool:
             await _alert(f"❌ *VALUE ELŐFIZETÉS MEGSZŰNT*\n👤 {email}")
         elif row.get("cancel_at_period_end") and not prev.get("cancel_at_period_end"):
             await _alert(f"⚠️ *VALUE LEMONDÁS*\n👤 {email}\n📅 Tag marad eddig: {hu_dt(row.get('current_period_end'))}")
-        elif prev.get("status") == "trialing" and row.get("status") == "active":
+        elif (prev.get("status") == "trialing" and row.get("status") == "active"
+              and _g(meta, "was_paying") != "1"):   # bónusznap vége egy már fizető tagnál: nem próbaidő-váltás
             await _alert(f"✅ *VALUE PRÓBAIDŐ → FIZETŐS*\n👤 {email}")
         if row.get("member"):
             await _enforce(row)
@@ -560,7 +561,120 @@ async def reminder_loop():
             await send_trial_reminders()
         except Exception as e:
             print(f"[value] Emlékeztető hiba: {e}")
+        try:
+            await bonus_day_once()
+        except Exception as e:
+            print(f"[value] Bónusznap hiba: {e}")
         await asyncio.sleep(REMINDER_EVERY)
+
+
+# ── Bónusznap: ha egy (budapesti) napon nem volt tipp, mindenki +1 napot kap ────────────────
+
+BONUS_TABLE = "value_extensions"
+BONUS_AFTER_HOUR = 1          # a tegnapi napot hajnali 1 után döntjük el (addigra minden tegnapi meccs elkezdődött)
+SIGNALS_TABLE = "value_signals"   # a value-scanner tippjei (ugyanabban a Supabase-projektben)
+
+
+def _bud_day_range(day):
+    start = BUDAPEST.localize(datetime(day.year, day.month, day.day))
+    nxt = day + timedelta(days=1)
+    return start, BUDAPEST.localize(datetime(nxt.year, nxt.month, nxt.day))
+
+
+def _had_public_tip(db, start, end) -> bool:
+    """Volt-e aznap nyilvános tipp: kiküldve aznap, vagy aznap kezdődött tippelt meccs."""
+    iso = lambda d: d.astimezone(pytz.utc).isoformat()
+    posted = db.table(SIGNALS_TABLE).select("id").eq("excluded", False) \
+        .gte("public_posted_at", iso(start)).lt("public_posted_at", iso(end)).limit(1).execute().data
+    played = db.table(SIGNALS_TABLE).select("id").eq("excluded", False).not_.is_("public_posted_at", "null") \
+        .gte("commence_time", iso(start)).lt("commence_time", iso(end)).limit(1).execute().data
+    return bool(posted or played)
+
+
+async def _extend_subscription(row) -> bool:
+    """A Stripe-előfizetés következő terhelése 1 nappal később (díjmentes nap a trial_end eltolásával)."""
+    key = _key(bool(row.get("livemode", True)))
+    sub = stripe.Subscription.retrieve(row["subscription_id"], api_key=key)
+    status = _g(sub, "status")
+    if status not in ("active", "trialing"):
+        return False
+    end = _g(sub, "trial_end") if status == "trialing" else None
+    if not end:
+        cpe = _g(sub, "current_period_end")
+        if not cpe:
+            items = _g(_g(sub, "items"), "data") or []
+            cpe = _g(items[0], "current_period_end") if items else None
+        end = cpe
+    if not end:
+        return False
+    meta = dict(_g(sub, "metadata") or {})
+    meta["bonus_days"] = str(int(meta.get("bonus_days") or 0) + 1)
+    if status == "active":
+        meta["was_paying"] = "1"    # a bónusznap utáni „trialing → active” nem próbaidő vége
+    params = {"trial_end": int(end) + 86400, "proration_behavior": "none", "metadata": meta}
+    cancel_at = _g(sub, "cancel_at")
+    if cancel_at and not _g(sub, "cancel_at_period_end"):
+        params["cancel_at"] = int(cancel_at) + 86400
+    new = stripe.Subscription.modify(row["subscription_id"], api_key=key, **params)
+    fields = sub_fields(new)
+    if status == "active":
+        fields["trial_reminder_at"] = datetime.now(pytz.utc).isoformat()   # ne kapjon „próbaidő vége” üzenetet
+    save_row(row["user_id"], fields)
+    return True
+
+
+async def bonus_day_once(now=None) -> dict | None:
+    """Ha tegnap (budapesti nap) nem volt nyilvános tipp, a lejáró régi VIP-tagok és kézi hozzáférések lejárata,
+    valamint a havi előfizetők következő terhelése 1 nappal később lesz. Naponta egyszer (value_extensions)."""
+    now = now or datetime.now(pytz.utc)
+    local = now.astimezone(BUDAPEST)
+    if local.hour < BONUS_AFTER_HOUR:
+        return None
+    day = local.date() - timedelta(days=1)
+    db = get_admin_db()
+    if db.table(BONUS_TABLE).select("day").eq("day", day.isoformat()).limit(1).execute().data:
+        return None
+    start, end = _bud_day_range(day)
+    if _had_public_tip(db, start, end):
+        db.table(BONUS_TABLE).insert({"day": day.isoformat(), "extended": False}).execute()
+        return {"day": day.isoformat(), "extended": False}
+    # Előbb lefoglaljuk a napot (egyedi kulcs), hogy egy újraindulás se adjon kétszer plusz napot
+    db.table(BONUS_TABLE).insert({"day": day.isoformat(), "extended": True}).execute()
+    vip = errors = 0
+    now_iso = now.isoformat()
+    users = db.table("felhasznalok").select("id, email, subscription_expires_at") \
+        .eq("subscription_status", "active").gt("subscription_expires_at", now_iso).execute().data or []
+    for u in users:
+        exp = _parse(u.get("subscription_expires_at"))
+        if not exp or exp.year >= 2049:          # örökös tag: nincs mit meghosszabbítani
+            continue
+        try:
+            db.table("felhasznalok").update({"subscription_expires_at": (exp + timedelta(days=1)).isoformat()}) \
+                .eq("id", u["id"]).execute()
+            vip += 1
+        except Exception as e:
+            errors += 1
+            print(f"[value] Bónusznap hiba (VIP {u.get('email')}): {e}")
+    subs = 0
+    rows = db.table(TABLE).select("*").in_("status", ["active", "trialing"]).execute().data or []
+    for row in rows:
+        if not row.get("subscription_id"):
+            continue
+        try:
+            if await _extend_subscription(row):
+                subs += 1
+        except Exception as e:
+            errors += 1
+            print(f"[value] Bónusznap hiba (előfizető {row.get('email')}): {e}")
+    try:
+        db.table(BONUS_TABLE).update({"vip_count": vip, "sub_count": subs, "errors": errors}) \
+            .eq("day", day.isoformat()).execute()
+    except Exception as e:
+        print(f"[value] Bónusznap összesítő mentési hiba: {e}")
+    await _alert(f"🎁 *VALUE BÓNUSZNAP*\n📅 {day.isoformat()}: nem volt tipp\n"
+                 f"+1 nap: {vip} VIP-tag, {subs} előfizető" + (f"\n⚠️ Hibák: {errors} (lásd a naplót)" if errors else ""))
+    print(f"[value] Bónusznap ({day}): {vip} VIP, {subs} előfizető, {errors} hiba")
+    return {"day": day.isoformat(), "extended": True, "vip": vip, "subs": subs, "errors": errors}
 
 
 # ── Weboldal ─────────────────────────────────────────────────────────────────
