@@ -639,11 +639,15 @@ async def value_checkout(request: Request):
         "subscription_data": sub_data,
         "metadata": meta,
         "allow_promotion_codes": True,
+        # A számlához (SzámlaBridge → Számlázz.hu) kötelező a vevő teljes címe: a Checkout alapból csak
+        # országot és irányítószámot kér, ezért a teljes számlázási címet kötelezővé tesszük.
+        "billing_address_collection": "required",
         "success_url": f"{SITE_URL}/value?payment=success",
         "cancel_url": f"{SITE_URL}/value?payment=cancel",
     }
     if row and row.get("stripe_customer_id") and bool(row.get("livemode")) == (not test):
         params["customer"] = row["stripe_customer_id"]      # visszatérő előfizető: ugyanaz a Stripe-ügyfél
+        params["customer_update"] = {"address": "auto", "name": "auto"}   # a megadott cím az ügyfélre is mentődjön
     else:
         params["customer_email"] = user["email"]
     try:
