@@ -37,3 +37,16 @@ alter table public.value_subscribers add column if not exists invited_at timesta
 
 -- ── Frissítés (2026. 11.): próbaidő vége előtti emlékeztető ────────────────────
 alter table public.value_subscribers add column if not exists trial_reminder_at timestamptz;
+
+-- ── Frissítés (2026. 12.): bónusznap ─────────────────────────────────────────────
+-- Ha egy (budapesti) napon nem volt tipp a Value-csatornában, a lejáró VIP-tagok és a havi előfizetők
+-- +1 napot kapnak. Naponta egy sor: ellenőrizve / meghosszabbítva (a value-scanner reggeli posztja is ezt nézi).
+create table if not exists public.value_extensions (
+    day        date primary key,
+    extended   boolean not null default false,
+    vip_count  int,
+    sub_count  int,
+    errors     int,
+    created_at timestamptz not null default now()
+);
+alter table public.value_extensions enable row level security;
