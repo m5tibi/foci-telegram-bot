@@ -582,13 +582,12 @@ def _bud_day_range(day):
 
 
 def _had_public_tip(db, start, end) -> bool:
-    """Volt-e aznap nyilvános tipp: kiküldve aznap, vagy aznap kezdődött tippelt meccs."""
+    """Volt-e aznapra nyilvános tipp: a tippet a meccs napjához számoljuk (mint a reggeli összesítő),
+    így az este kiküldött, másnapi meccsre szóló tipp a másnap tippje."""
     iso = lambda d: d.astimezone(pytz.utc).isoformat()
-    posted = db.table(SIGNALS_TABLE).select("id").eq("excluded", False) \
-        .gte("public_posted_at", iso(start)).lt("public_posted_at", iso(end)).limit(1).execute().data
     played = db.table(SIGNALS_TABLE).select("id").eq("excluded", False).not_.is_("public_posted_at", "null") \
         .gte("commence_time", iso(start)).lt("commence_time", iso(end)).limit(1).execute().data
-    return bool(posted or played)
+    return bool(played)
 
 
 def _plain(o) -> dict:
