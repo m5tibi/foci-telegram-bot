@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Kézi eredmény – Admin{% endblock %}
+{% block content %}
+<style>
+  .fa-wrap { max-width: 860px; margin: 20px auto; color: #E2E8F0; }
+  .fa-tabs { display: flex; gap: 8px; justify-content: center; margin-bottom: 18px; flex-wrap: wrap; }
+  .fa-tabs a { padding: 8px 16px; border-radius: 20px; background: #2D3748; color: #E2E8F0; text-decoration: none; border: 1px solid #4A5568; }
+  .fa-tabs a.on { background: #D4AF37; color: #1A202C; font-weight: 700; border-color: #D4AF37; }
+  .fa-card { background: #2D3748; border-radius: 12px; padding: 20px 24px; margin-bottom: 20px; }
+  .fa-card label { display: block; margin: 10px 0 4px; color: #A0AEC0; font-size: .9rem; }
+  .fa-card input, .fa-card select { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #4A5568; background: #1A202C; color: #E2E8F0; }
+  .fa-btn { margin-top: 16px; border: 0; border-radius: 24px; padding: 11px 26px; font-weight: 800; cursor: pointer; background: linear-gradient(135deg, #D4AF37, #F2D060); color: #1A202C; }
+  .fa-table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+  .fa-table th, .fa-table td { padding: 8px 6px; border-bottom: 1px solid #4A5568; text-align: left; }
+  .fa-table th { color: #A0AEC0; font-weight: 600; }
+  .fa-revoke { background: #4A2222; color: #FEB2B2; border: 1px solid #C53030; border-radius: 16px; padding: 4px 12px; cursor: pointer; }
+  .fa-note { color: #A0AEC0; font-size: .85rem; margin-top: 10px; }
+  .fa-scroll { overflow-x: auto; }
+  .fa-score { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .fa-score input { width: 64px; padding: 6px; border-radius: 8px; border: 1px solid #4A5568; background: #1A202C; color: #E2E8F0; text-align: center; }
+  .fa-small { border: 0; border-radius: 16px; padding: 6px 14px; font-weight: 700; cursor: pointer; background: linear-gradient(135deg, #D4AF37, #F2D060); color: #1A202C; }
+  .fa-tip { color: #F2D060; }
+</style>
+<div class="container fa-wrap">
+  <div class="fa-tabs">
+    <a href="/admin/marketing-email">📧 Marketing e-mail</a>
+    <a href="/admin/ingyenes-hozzaferes">🎁 Ingyenes hozzáférés</a>
+    <a class="on" href="/admin/value-eredmenyek">🏁 Kézi eredmény</a>
+  </div>
+  <h1 style="text-align:center;margin:0 0 18px">🏁 Value – kézi eredmény</h1>
+
+  {% if message %}<div style="background:#2A433A;border:1px solid #38A169;border-radius:8px;padding:14px 18px;margin-bottom:18px;color:#9AE6B4;">✅ {{ message }}</div>{% endif %}
+  {% if error %}<div style="background:#4A2222;border:1px solid #C53030;border-radius:8px;padding:14px 18px;margin-bottom:18px;color:#FEB2B2;">❌ {{ error }}</div>{% endif %}
+
+  <div class="fa-card">
+    <h2 style="margin:0 0 10px;font-size:1.1rem">Elkezdődött, még el nem számolt tippek ({{ open|length }})</h2>
+    {% if open %}
+    <div class="fa-scroll">
+    <table class="fa-table">
+      <tr><th>#</th><th>Meccs</th><th>Tipp</th><th>Végeredmény (hazai – vendég)</th></tr>
+      {% for s in open %}
+      <tr>
+        <td>{{ s.no or '–' }}</td>
+        <td>{{ s.match }}<br><span class="fa-note">{{ s.sport }} · {{ s.league }} · {{ s.start }}</span></td>
+        <td><span class="fa-tip">{{ s.label }}</span> @{{ s.odds }}{% if s.manual %}<br><span class="fa-note">Megadva: {{ s.manual }} – elszámolásra vár</span>{% endif %}</td>
+        <td>
+          <form method="POST" action="/admin/value-eredmenyek/{{ s.id }}" class="fa-score" style="margin:0">
+            <input type="number" name="home" min="0" max="300" required aria-label="{{ s.home }}" placeholder="hazai">
+            <span>–</span>
+            <input type="number" name="away" min="0" max="300" required aria-label="{{ s.away }}" placeholder="vendég">
+            <button class="fa-small" type="submit" name="action" value="score">Mentés</button>
+          </form>
+          <form method="POST" action="/admin/value-eredmenyek/{{ s.id }}" style="margin:6px 0 0"
+                onsubmit="return confirm('Biztosan elmaradtnak jelölöd? A tét visszajár.')">
+            <button class="fa-revoke" type="submit" name="action" value="void">Elmaradt</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </table>
+    </div>
+    {% else %}<p class="fa-note">Nincs elszámolásra váró tipp. 👍</p>{% endif %}
+    <p class="fa-note">A végeredményt a <b>hosszabbítással és büntetőkkel együtt</b> add meg (jégkorongnál és kosárnál a tippek így
+      értendők; jégkorongban a büntetőpárbaj győztese +1 gólt kap, pl. 2–2 után büntetőkkel nyer a vendég: 2–3). Focinál a rendes
+      játékidő (90 perc + hosszabbítás nélkül) számít. Mentés után a szkenner 10 percen belül elszámolja a tippet, és kiküldi a
+      csatornába a „Lefutott tipp” üzenetet. A friss tippek 2–3 órán belül maguktól is elszámolódnak, ha a ligához van automatikus eredmény.</p>
+  </div>
+
+  <div class="fa-card">
+    <h2 style="margin:0 0 10px;font-size:1.1rem">Kézzel megadott eredmények (utolsó 14 nap)</h2>
+    {% if recent %}
+    <div class="fa-scroll">
+    <table class="fa-table">
+      <tr><th>#</th><th>Meccs</th><th>Tipp</th><th>Megadva</th><th>Elszámolás</th></tr>
+      {% for s in recent %}
+      <tr>
+        <td>{{ s.no or '–' }}</td>
+        <td>{{ s.match }}<br><span class="fa-note">{{ s.start }}</span></td>
+        <td>{{ s.label }} @{{ s.odds }}</td>
+        <td>{{ s.manual }}</td>
+        <td>{{ s.result if s.settled else 'vár (10 percen belül)' }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    </div>
+    {% else %}<p class="fa-note">Még nincs kézzel megadott eredmény.</p>{% endif %}
+  </div>
+</div>
+{% endblock %}
