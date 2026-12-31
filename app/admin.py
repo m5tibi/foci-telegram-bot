@@ -306,3 +306,112 @@ async def revoke_free_access(user_id: str, request: Request):
     if row and row.get("member"):
         await vs._enforce(row, user)   # ha nincs Value-előfizetése sem, a bot kilépteti
     return _access_redirect(message=f"{user.get('email')}: hozzáférés visszavonva.")
+
+
+# --- VALUE: KÉZI EREDMÉNY ---
+# Az Odds API néhány ligához (pl. Mestis, Liiga, AHL, tenisz) nem ad eredményt, ezért ezek a tippek nem számolódnak el
+# maguktól. Itt a végeredmény (vagy az „elmaradt” jelölés) a value_signals manual_* mezőibe kerül; a value-scanner a
+# következő körben (10 percen belül) elszámolja, és kiküldi a „Lefutott tipp” üzenetet.
+SIGNALS_TABLE = "value_signals"
+SPORT_HU = {"soccer": "⚽ Foci", "basketball": "🏀 Kosár", "icehockey": "🏒 Jégkorong", "handball": "🤾 Kézilabda",
+            "tennis": "🎾 Tenisz", "americanfootball": "🏈 Amerikai foci", "baseball": "⚾ Baseball"}
+
+
+def _num(x) -> str:
+    try:
+        return f"{float(x):g}".replace(".", ",")
+    except (TypeError, ValueError):
+        return "?"
+
+
+def _signal_label(s: dict) -> str:
+    """A tipp rövid magyar leírása (pl. „TUTO Hockey győzelem”, „5,5 gól felett”, „Ajax -1,5”)."""
+    m, o, p = s.get("market"), s.get("outcome_name") or "", s.get("point")
+    if m == "h2h":
+        return "Döntetlen" if o == "Draw" else f"{o} győzelem"
+    if m == "totals":
+        return f"{_num(p)} {'felett' if o == 'Over' else 'alatt'}"
+    if m == "spreads":
+        try:
+            pt = f"{float(p):+g}".replace(".", ",")
+        except (TypeError, ValueError):
+            pt = "?"
+        return f"{o} {pt}"
+    return f"{m}: {o} {_num(p) if p is not None else ''}".strip()
+
+
+def _signal_view(s: dict) -> dict:
+    from .value_sub import hu_dt
+    sport = (s.get("sport_key") or "").split("_")[0]
+    manual = None
+    if s.get("manual_void"):
+        manual = "elmaradt"
+    elif s.get("manual_home") is not None and s.get("manual_away") is not None:
+        manual = f"{s['manual_home']}–{s['manual_away']}"
+    return {
+        "id": s["id"], "no": s.get("public_no"), "match": f"{s.get('home_team')} – {s.get('away_team')}",
+        "home": s.get("home_team"), "away": s.get("away_team"),
+        "sport": SPORT_HU.get(sport, sport), "league": s.get("sport_key"), "start": hu_dt(s.get("commence_time")),
+        "label": _signal_label(s), "odds": _num(s.get("soft_odds")), "manual": manual,
+        "result": s.get("result"), "score": (f"{s['home_score']}–{s['away_score']}" if s.get("home_score") is not None else None),
+        "settled": bool(s.get("settled_at")),
+    }
+
+
+def _results_redirect(message=None, error=None):
+    from urllib.parse import urlencode
+    q = urlencode({k: v for k, v in (("message", message), ("error", error)) if v})
+    return RedirectResponse(url="/admin/value-eredmenyek" + (f"?{q}" if q else ""), status_code=303)
+
+
+@router.get("/admin/value-eredmenyek", response_class=HTMLResponse)
+async def get_value_results(request: Request, message: str = None, error: str = None):
+    if not is_admin(request):
+        return RedirectResponse(url="/", status_code=303)
+    from datetime import timedelta
+    db = get_admin_db()
+    now = datetime.now(pytz.utc)
+    base = lambda: db.table(SIGNALS_TABLE).select("*").not_.is_("public_posted_at", "null").eq("excluded", False)
+    open_rows = base().is_("settled_at", "null").lt("commence_time", now.isoformat()) \
+        .order("commence_time").limit(200).execute().data or []
+    recent = []
+    try:   # a kézzel megadottak az utolsó 14 napból (a manual_* mezők a value-scanner első futása után léteznek)
+        recent = base().gt("commence_time", (now - timedelta(days=14)).isoformat()) \
+            .or_("manual_void.eq.true,manual_home.not.is.null").order("commence_time", desc=True).limit(50).execute().data or []
+    except Exception as e:
+        print(f"[admin] value-eredmények: kézi lista nem olvasható ({e})")
+    return templates.TemplateResponse(request=request, name="admin_results.html", context={
+        "user": get_current_user(request), "message": message, "error": error,
+        "open": [_signal_view(s) for s in open_rows], "recent": [_signal_view(s) for s in recent],
+    })
+
+
+@router.post("/admin/value-eredmenyek/{signal_id}")
+async def post_value_result(signal_id: int, request: Request, action: str = Form("score"),
+                            home: str = Form(""), away: str = Form("")):
+    if not is_admin(request):
+        return RedirectResponse(url="/", status_code=303)
+    db = get_admin_db()
+    rows = db.table(SIGNALS_TABLE).select("*").eq("id", signal_id).limit(1).execute().data or []
+    sig = (rows or [None])[0]
+    if not sig:
+        return _results_redirect(error="Nincs ilyen tipp.")
+    name = f"#{sig.get('public_no')} {sig.get('home_team')} – {sig.get('away_team')}"
+    if sig.get("settled_at"):
+        return _results_redirect(error=f"{name} már el van számolva.")
+    if action == "void":
+        fields, what = {"manual_void": True, "manual_home": None, "manual_away": None}, "elmaradt (a tét visszajár)"
+    else:
+        try:
+            h, a = int(home.strip()), int(away.strip())
+        except (ValueError, AttributeError):
+            return _results_redirect(error=f"{name}: adj meg két egész számot (hazai és vendég).")
+        if not (0 <= h <= 300 and 0 <= a <= 300):
+            return _results_redirect(error=f"{name}: hibás eredmény.")
+        fields, what = {"manual_home": h, "manual_away": a, "manual_void": False}, f"{h}–{a}"
+    try:
+        db.table(SIGNALS_TABLE).update(fields).eq("id", signal_id).is_("settled_at", "null").execute()
+    except Exception as e:
+        print(f"[admin] value-eredmény mentési hiba: {e}")
+        return _results_redirect(error="Nem sikerült menteni. Ha most frissült a value-scanner, várj a következő futásáig (10 perc), és próbáld újra.")
+    return _results_redirect(message=f"{name}: {what} rögzítve. A szkenner 10 percen belül elszámolja, és kiküldi a csatornába a „Lefutott tipp” üzenetet.")
